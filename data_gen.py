@@ -17,6 +17,10 @@ Results come from FastF1's Ergast (Jolpica) interface. Practice laps and
 weather come from F1 live timing, which requires an F1 account: set
 F1_USERNAME and F1_PASSWORD in the environment or in a .env file,
 otherwise those columns are left empty.
+
+Each finished season is checkpointed to ``--checkpoint-dir`` and the output
+CSV is rewritten after every season, so an interrupted run keeps its
+progress and a rerun resumes from the first unfinished season.
 """
 
 import argparse
@@ -36,6 +40,7 @@ DEFAULT_START_YEAR = 2018
 DEFAULT_END_YEAR = 2025
 DEFAULT_OUTPUT = Path("data/f1_dataset.csv")
 DEFAULT_CACHE_DIR = Path(".fastf1_cache")
+DEFAULT_CHECKPOINT_DIR = Path("data/seasons")
 ERGAST_PAGE_LIMIT = 100
 PRACTICE_SESSIONS = ("FP1", "FP2", "FP3")
 FORM_WINDOW = 5
@@ -89,12 +94,36 @@ def flatten_response(response) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
+def retry_on_rate_limit(fetch, description: str):
+    """Call ``fetch()``, waiting out FastF1's hourly rate limit between attempts.
+
+    Raises RateLimitExceededError if the limit outlasts every retry.
+    """
+    for attempt in range(1, RATE_LIMIT_RETRIES + 1):
+        try:
+            return fetch()
+        except RateLimitExceededError as error:
+            if attempt == RATE_LIMIT_RETRIES:
+                raise
+            logger.info(
+                "Rate limit hit (%s) while fetching %s, waiting %ds (attempt %d/%d)",
+                error, description, RATE_LIMIT_WAIT_SECONDS, attempt, RATE_LIMIT_RETRIES,
+            )
+            time.sleep(RATE_LIMIT_WAIT_SECONDS)
+
+
 def fetch_season_results(ergast: Ergast, year: int) -> dict:
     """Fetch race, qualifying and sprint results for every round of a season."""
+    requests = {
+        "race": ergast.get_race_results,
+        "quali": ergast.get_qualifying_results,
+        "sprint": ergast.get_sprint_results,
+    }
     return {
-        "race": flatten_response(ergast.get_race_results(season=year)),
-        "quali": flatten_response(ergast.get_qualifying_results(season=year)),
-        "sprint": flatten_response(ergast.get_sprint_results(season=year)),
+        kind: retry_on_rate_limit(
+            lambda get=get: flatten_response(get(season=year)), f"{year} {kind} results"
+        )
+        for kind, get in requests.items()
     }
 
 
@@ -276,22 +305,22 @@ def load_session(year: int, round_number: int, identifier: str, *, laps: bool):
     FastF1 allows 500 requests per rolling hour; when that limit is hit,
     wait and retry rather than leaving the session's columns empty.
     """
-    for _ in range(RATE_LIMIT_RETRIES):
-        try:
-            session = fastf1.get_session(year, round_number, identifier)
-            session.load(laps=laps, telemetry=False, weather=True, messages=laps)
-            return session
-        except RateLimitExceededError:
-            logger.info("FastF1 rate limit hit, waiting %ds", RATE_LIMIT_WAIT_SECONDS)
-            time.sleep(RATE_LIMIT_WAIT_SECONDS)
-        except (ValueError, KeyError) as error:
-            logger.debug("No %s session for %s round %s: %s", identifier, year, round_number, error)
-            return None
-        except Exception as error:  # FastF1 raises many types for missing feeds
-            logger.warning("Failed to load %s %s round %s: %s", identifier, year, round_number, error)
-            return None
-    logger.warning("Gave up on %s %s round %s after rate-limit retries", identifier, year, round_number)
-    return None
+    def fetch():
+        session = fastf1.get_session(year, round_number, identifier)
+        session.load(laps=laps, telemetry=False, weather=True, messages=laps)
+        return session
+
+    try:
+        return retry_on_rate_limit(fetch, f"{identifier} {year} round {round_number}")
+    except RateLimitExceededError:
+        logger.warning("Gave up on %s %s round %s after rate-limit retries", identifier, year, round_number)
+        return None
+    except (ValueError, KeyError) as error:
+        logger.debug("No %s session for %s round %s: %s", identifier, year, round_number, error)
+        return None
+    except Exception as error:  # FastF1 raises many types for missing feeds
+        logger.warning("Failed to load %s %s round %s: %s", identifier, year, round_number, error)
+        return None
 
 
 def session_frame(session, attribute: str) -> pd.DataFrame:
@@ -334,18 +363,63 @@ def has_live_timing_credentials() -> bool:
     return all(os.environ.get(name) for name in CREDENTIAL_ENV_VARS)
 
 
-def build_dataset(start_year: int, end_year: int, *, include_live_timing: bool) -> pd.DataFrame:
-    """Build the full dataset for seasons ``start_year``..``end_year`` inclusive."""
+def checkpoint_path(checkpoint_dir: Path, year: int, include_live_timing: bool) -> Path:
+    """Where a finished season is saved; runs with and without live timing differ."""
+    suffix = "_live" if include_live_timing else ""
+    return checkpoint_dir / f"{year}{suffix}.pkl"
+
+
+def build_season(ergast: Ergast, year: int, *, include_live_timing: bool) -> pd.DataFrame:
+    """Fetch one season's results, plus practice and weather when requested."""
+    logger.info("Fetching %d results", year)
+    season = build_results_frame(fetch_season_results(ergast, year))
+    if include_live_timing:
+        logger.info("Fetching %d practice and weather data", year)
+        season = add_live_timing(season)
+    return season
+
+
+def load_or_build_season(
+    ergast: Ergast, year: int, *, include_live_timing: bool, checkpoint_dir: Path, fresh: bool
+) -> pd.DataFrame:
+    """Reuse a season's checkpoint if one exists, otherwise build and save it."""
+    path = checkpoint_path(checkpoint_dir, year, include_live_timing)
+    if path.exists() and not fresh:
+        logger.info("Using checkpoint %s", path)
+        return pd.read_pickle(path)
+    season = build_season(ergast, year, include_live_timing=include_live_timing)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    season.to_pickle(path)
+    return season
+
+
+def build_dataset(
+    start_year: int,
+    end_year: int,
+    *,
+    include_live_timing: bool,
+    checkpoint_dir: Path,
+    output: Path,
+    fresh: bool = False,
+) -> pd.DataFrame:
+    """Build the full dataset for seasons ``start_year``..``end_year`` inclusive.
+
+    The CSV at ``output`` is rewritten after each season so it always holds
+    every season finished so far.
+    """
     ergast = Ergast(result_type="pandas", auto_cast=True, limit=ERGAST_PAGE_LIMIT)
+    output.parent.mkdir(parents=True, exist_ok=True)
     seasons = []
     for year in range(start_year, end_year + 1):
-        logger.info("Fetching %d results", year)
-        season = build_results_frame(fetch_season_results(ergast, year))
-        if include_live_timing:
-            logger.info("Fetching %d practice and weather data", year)
-            season = add_live_timing(season)
-        seasons.append(season)
-    return add_form_features(pd.concat(seasons, ignore_index=True))
+        season = load_or_build_season(
+            ergast, year, include_live_timing=include_live_timing,
+            checkpoint_dir=checkpoint_dir, fresh=fresh,
+        )
+        seasons = [*seasons, season]
+        dataset = add_form_features(pd.concat(seasons, ignore_index=True))
+        dataset.to_csv(output, index=False)
+        logger.info("Saved seasons %d-%d to %s", start_year, year, output)
+    return dataset
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -354,6 +428,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--end", type=int, default=DEFAULT_END_YEAR, help="last season")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="CSV path")
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+    parser.add_argument(
+        "--checkpoint-dir", type=Path, default=DEFAULT_CHECKPOINT_DIR,
+        help="where finished seasons are saved so an interrupted run can resume",
+    )
+    parser.add_argument(
+        "--fresh", action="store_true",
+        help="rebuild every season instead of reusing saved checkpoints",
+    )
     parser.add_argument(
         "--skip-live-timing", action="store_true",
         help="skip practice and weather data even if F1 credentials are set",
@@ -383,9 +465,10 @@ def main(argv=None) -> None:
             "F1_USERNAME/F1_PASSWORD not set: practice and weather columns will be skipped"
         )
 
-    dataset = build_dataset(args.start, args.end, include_live_timing=include_live_timing)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    dataset.to_csv(args.output, index=False)
+    dataset = build_dataset(
+        args.start, args.end, include_live_timing=include_live_timing,
+        checkpoint_dir=args.checkpoint_dir, output=args.output, fresh=args.fresh,
+    )
     logger.info("Wrote %d rows x %d columns to %s", *dataset.shape, args.output)
 
 

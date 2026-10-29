@@ -5,7 +5,9 @@ from fastf1.exceptions import RateLimitExceededError
 import data_gen
 from data_gen import (
     add_form_features,
+    build_dataset,
     build_results_frame,
+    fetch_season_results,
     flatten_response,
     is_classified,
     load_session,
@@ -225,3 +227,119 @@ def test_load_session_returns_none_for_missing_session(monkeypatch):
     monkeypatch.setattr(data_gen.fastf1, "get_session", fake_get_session)
 
     assert load_session(2024, 5, "FP2", laps=True) is None
+
+
+def test_load_session_gives_up_after_rate_limit_retries(monkeypatch):
+    def fake_get_session(*args):
+        raise RateLimitExceededError("any API: 500 calls/h")
+
+    sleeps = []
+    monkeypatch.setattr(data_gen.fastf1, "get_session", fake_get_session)
+    monkeypatch.setattr(data_gen.time, "sleep", sleeps.append)
+
+    assert load_session(2024, 1, "FP1", laps=True) is None
+    assert len(sleeps) == data_gen.RATE_LIMIT_RETRIES - 1  # no wait after the last try
+
+
+class FakeErgast:
+    """Ergast stand-in whose race results call hits the rate limit once."""
+
+    def __init__(self):
+        self.race_calls = 0
+
+    def get_race_results(self, season):
+        self.race_calls += 1
+        if self.race_calls == 1:
+            raise RateLimitExceededError("*.jolpi.ca: 200 calls/h")
+        return self._page(season)
+
+    def get_qualifying_results(self, season):
+        return self._page(season)
+
+    def get_sprint_results(self, season):
+        return self._page(season)
+
+    @staticmethod
+    def _page(season):
+        desc = pd.DataFrame({"season": [season], "round": [1]})
+        return FakePage(desc, [pd.DataFrame({"driverId": ["a"]})])
+
+
+def test_fetch_season_results_waits_and_retries_after_rate_limit(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(data_gen.time, "sleep", sleeps.append)
+    ergast = FakeErgast()
+
+    results = fetch_season_results(ergast, 2024)
+
+    assert ergast.race_calls == 2
+    assert results["race"]["driverId"].tolist() == ["a"]
+    assert sleeps == [data_gen.RATE_LIMIT_WAIT_SECONDS]
+
+
+def fake_season_fetch(failing_years):
+    def fetch(ergast, year):
+        if year in failing_years:
+            raise RuntimeError(f"network down for {year}")
+        results = two_round_results()
+        return {kind: frame.assign(season=year) for kind, frame in results.items()}
+    return fetch
+
+
+def test_build_dataset_writes_completed_seasons_before_a_crash(monkeypatch, tmp_path):
+    # Arrange: 2024 succeeds, 2025 fails partway through the run
+    monkeypatch.setattr(data_gen, "fetch_season_results", fake_season_fetch({2025}))
+    output = tmp_path / "dataset.csv"
+
+    # Act
+    with pytest.raises(RuntimeError):
+        build_dataset(2024, 2025, include_live_timing=False,
+                      checkpoint_dir=tmp_path / "seasons", output=output)
+
+    # Assert
+    written = pd.read_csv(output)
+    assert set(written["year"]) == {2024}
+    assert "driver_points_before" in written.columns
+
+
+def test_build_dataset_resumes_from_season_checkpoints(monkeypatch, tmp_path):
+    # Arrange: a first run checkpoints 2024, then the network goes down
+    checkpoint_dir = tmp_path / "seasons"
+    output = tmp_path / "dataset.csv"
+    monkeypatch.setattr(data_gen, "fetch_season_results", fake_season_fetch({2025}))
+    with pytest.raises(RuntimeError):
+        build_dataset(2024, 2025, include_live_timing=False,
+                      checkpoint_dir=checkpoint_dir, output=output)
+    monkeypatch.setattr(data_gen, "fetch_season_results", fake_season_fetch({2024}))
+
+    # Act: 2024 must come from the checkpoint, not the (failing) API
+    dataset = build_dataset(2024, 2025, include_live_timing=False,
+                            checkpoint_dir=checkpoint_dir, output=output)
+
+    # Assert
+    assert set(dataset["year"]) == {2024, 2025}
+    assert set(pd.read_csv(output)["year"]) == {2024, 2025}
+
+
+def test_build_dataset_keeps_live_timing_checkpoints_separate(monkeypatch, tmp_path):
+    checkpoint_dir = tmp_path / "seasons"
+    monkeypatch.setattr(data_gen, "fetch_season_results", fake_season_fetch(set()))
+    build_dataset(2024, 2024, include_live_timing=False,
+                  checkpoint_dir=checkpoint_dir, output=tmp_path / "a.csv")
+    monkeypatch.setattr(data_gen, "fetch_season_results", fake_season_fetch({2024}))
+
+    with pytest.raises(RuntimeError):
+        build_dataset(2024, 2024, include_live_timing=True,
+                      checkpoint_dir=checkpoint_dir, output=tmp_path / "b.csv")
+
+
+def test_build_dataset_fresh_ignores_existing_checkpoints(monkeypatch, tmp_path):
+    checkpoint_dir = tmp_path / "seasons"
+    monkeypatch.setattr(data_gen, "fetch_season_results", fake_season_fetch(set()))
+    build_dataset(2024, 2024, include_live_timing=False,
+                  checkpoint_dir=checkpoint_dir, output=tmp_path / "a.csv")
+    monkeypatch.setattr(data_gen, "fetch_season_results", fake_season_fetch({2024}))
+
+    with pytest.raises(RuntimeError):
+        build_dataset(2024, 2024, include_live_timing=False,
+                      checkpoint_dir=checkpoint_dir, output=tmp_path / "a.csv", fresh=True)
