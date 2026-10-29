@@ -27,3 +27,6 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+
+# FastF1 cache
+.fastf1_cache/

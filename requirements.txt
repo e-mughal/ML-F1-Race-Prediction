@@ -1,0 +1,4 @@
+fastf1>=3.9
+numpy
+pandas
+pytest
