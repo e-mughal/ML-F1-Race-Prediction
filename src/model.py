@@ -75,18 +75,18 @@ def pick_settings(model, splits):
     return model.SETTINGS[int(np.argmin(dev_rmse))]
 
 
-def main():
-    chosen = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "all"
-    models = list(MODELS.values()) if chosen == "all" else [MODELS[chosen]]
+def run(models):
+    """Tune and test each model. Returns a table of test RMSE/MAE (averaged over SEEDS) vs. the baseline."""
 
     df = load_data()
     splits = {seed: make_splits(df, seed) for seed in SEEDS}
+    train, dev, test = splits[SEEDS[0]]
+    print(f"Races: train {train[RACE].nunique()}, dev {dev[RACE].nunique()}, test {test[RACE].nunique()}")
 
     results = {"Qualifying baseline": [errors(test, test["start"].values) for train, dev, test in splits.values()]}
-    settings_used = {}
     for model in models:
         best = pick_settings(model, splits)
-        settings_used[model.NAME] = best
+        print(f"{model.NAME}: settings picked on dev {best}")
         results[model.NAME] = [errors(test, model.train(train, best, seed)(test))
                                for seed, (train, _, test) in splits.items()]
 
@@ -94,14 +94,15 @@ def main():
     baseline = table.loc["Qualifying baseline"]
     table["RMSE vs baseline %"] = (table["RMSE"] / baseline["RMSE"] - 1) * 100
     table["MAE vs baseline %"] = (table["MAE"] / baseline["MAE"] - 1) * 100
+    return table
 
-    train, dev, test = splits[SEEDS[0]]
-    print(f"Races: train {train[RACE].nunique()}, dev {dev[RACE].nunique()}, test {test[RACE].nunique()} "
-          f"(averaged over {len(SEEDS)} shuffles)")
-    print("Settings picked on dev:")
-    for name, best in settings_used.items():
-        print(f"  {name}: {best}")
-    print()
+
+def main():
+    chosen = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "all"
+    models = list(MODELS.values()) if chosen == "all" else [MODELS[chosen]]
+
+    table = run(models)
+    print(f"\nTest results, averaged over {len(SEEDS)} shuffles:")
     print(table.round(3).to_string())
 
 
