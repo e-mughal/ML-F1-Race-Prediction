@@ -8,7 +8,7 @@ Trains and tests the models against the qualifying-order baseline.
   2. each model's settings are picked on the dev set
   3. each model is trained with those settings and scored once on the test set
 
-Repeated for 5 different shuffles (SEEDS) and averaged.
+Repeated for 5 random splits (NUM_SPLITS) and averaged; the splits are new on every run.
 Run from the repo root: python src/model.py [--model xgboost|linear|tree|forest]  (default: all)
 """
 
@@ -29,7 +29,7 @@ import xgboost_ranker
 from features import RACE, TARGET, load_data
 
 MODELS = {"xgboost": xgboost_ranker, "linear": linear, "tree": decision_tree, "forest": random_forest}
-SEEDS = [0, 1, 2, 3, 4]
+NUM_SPLITS = 5
 
 
 def split_season(season, seed):
@@ -76,11 +76,15 @@ def pick_settings(model, splits):
 
 
 def run(models):
-    """Tune and test each model. Returns a table of test RMSE/MAE (averaged over SEEDS) vs. the baseline."""
+    """Tune and test each model. Returns a table of test RMSE/MAE (averaged over the splits) vs. the baseline."""
 
     df = load_data()
-    splits = {seed: make_splits(df, seed) for seed in SEEDS}
-    train, dev, test = splits[SEEDS[0]]
+    # New random seeds every run, so every season gets a different 70/10/20 split each time.
+    # They're printed so a run can be repeated by hand if needed.
+    seeds = [int(seed) for seed in np.random.default_rng().integers(0, 1_000_000, NUM_SPLITS)]
+    print(f"Split seeds this run: {seeds}")
+    splits = {seed: make_splits(df, seed) for seed in seeds}
+    train, dev, test = splits[seeds[0]]
     print(f"Races: train {train[RACE].nunique()}, dev {dev[RACE].nunique()}, test {test[RACE].nunique()}")
 
     results = {"Qualifying baseline": [errors(test, test["start"].values) for train, dev, test in splits.values()]}
@@ -102,7 +106,7 @@ def main():
     models = list(MODELS.values()) if chosen == "all" else [MODELS[chosen]]
 
     table = run(models)
-    print(f"\nTest results, averaged over {len(SEEDS)} shuffles:")
+    print(f"\nTest results, averaged over {NUM_SPLITS} random splits:")
     print(table.round(3).to_string())
 
 

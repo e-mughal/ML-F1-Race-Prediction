@@ -44,7 +44,7 @@ def bar_chart(table, metric, title, filename):
                 ha="right", va="center", fontsize=9, color="white", fontweight="bold")
 
     ax.set_xlim(0, max(values) * 1.05)
-    ax.set_xlabel(f"{metric} in finishing positions, averaged over {len(model.SEEDS)} random splits",
+    ax.set_xlabel(f"{metric} in finishing positions, averaged over {model.NUM_SPLITS} random splits",
                   color=TEXT_SECONDARY)
     ax.set_title(title, loc="left", fontsize=12, color=TEXT)
     ax.tick_params(colors=TEXT_SECONDARY, length=0)
