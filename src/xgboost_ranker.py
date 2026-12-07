@@ -33,4 +33,6 @@ def train(train_df, settings, seed):
                           random_state=seed, **settings)
     model.fit(train_df[FEATURES].fillna(mean), relevance, group=race_sizes)
 
-    return lambda d: -model.predict(d[FEATURES].fillna(mean))
+    score = lambda d: -model.predict(d[FEATURES].fillna(mean))
+    score.model = model  # kept so analysis.py can read the feature importances
+    return score
