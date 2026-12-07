@@ -15,10 +15,10 @@ To run the models and re-generate our table 3:
 
 ```python src/model.py```
 
-To generated the 3 figures and the csv with data for the figures:
+To generated the 3 figures and the csv with data for analysis:
 
 ```python src/plots.py```
 
-To generate table 2, and some extra analysis:
+To generate table 2, and the analysis mentioned above analysis:
 
 ```python src/analysis.py```
