@@ -19,6 +19,6 @@ To generated the 3 figures and the csv with data for analysis:
 
 ```python src/plots.py```
 
-To generate table 2, and the analysis mentioned above:
+To generate table 2, and the analysis mentioned above (must be ran after command above (plots.py)):
 
 ```python src/analysis.py```
